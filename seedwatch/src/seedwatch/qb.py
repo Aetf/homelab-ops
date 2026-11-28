@@ -1,7 +1,9 @@
 """Minimal async qBittorrent Web API client.
 
-Auth relies on the WebUI's localhost auth bypass (the service runs with
-host networking on the same machine as qbittorrent-nox).
+With an API key (`WebUI\\APIKey`, qBittorrent 5.3 and later), every request
+carries it as a Bearer token. Without one, auth relies on the WebUI's
+localhost auth bypass, which holds where the service shares the host's
+network with qbittorrent-nox.
 """
 
 from __future__ import annotations
@@ -13,17 +15,20 @@ import aiohttp
 
 
 class QBClient:
-    def __init__(self, base_url: str, session: aiohttp.ClientSession) -> None:
+    def __init__(
+        self, base_url: str, session: aiohttp.ClientSession, api_key: str | None = None
+    ) -> None:
         self._api = base_url.rstrip("/") + "/api/v2"
         self._session = session
+        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     async def _get(self, path: str, **params: str) -> Any:
-        async with self._session.get(self._api + path, params=params) as resp:
+        async with self._session.get(self._api + path, params=params, headers=self._headers) as resp:
             resp.raise_for_status()
             return await resp.json()
 
     async def _post(self, path: str, data: dict[str, str]) -> None:
-        async with self._session.post(self._api + path, data=data) as resp:
+        async with self._session.post(self._api + path, data=data, headers=self._headers) as resp:
             resp.raise_for_status()
 
     async def torrents_info(self) -> list[dict[str, Any]]:

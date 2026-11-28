@@ -51,7 +51,7 @@ async def scan_loop(qb: QBClient) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with aiohttp.ClientSession() as session:
-        app.state.qb = QBClient(cfg.qb_url, session)
+        app.state.qb = QBClient(cfg.qb_url, session, cfg.qb_api_key)
         task = asyncio.create_task(scan_loop(app.state.qb))
         try:
             yield

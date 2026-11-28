@@ -23,6 +23,8 @@ class TrackerPolicy:
 @dataclass(frozen=True)
 class Config:
     qb_url: str = "http://127.0.0.1:9876"
+    # The WebUI's API key; None relies on its localhost auth bypass.
+    qb_api_key: str | None = None
     downloads: Path = Path("/mnt/nas/Downloads")
     # Only these categories are hardlinked into Media by move.sh; the
     # nlink criterion is meaningless for anything else.
@@ -67,6 +69,7 @@ def load_config() -> Config:
     }
     return Config(
         qb_url=os.environ.get("QB_URL", qb.get("url", Config.qb_url)),
+        qb_api_key=os.environ.get("QB_API_KEY") or None,
         downloads=Path(scan.get("downloads", str(Config.downloads))),
         managed_categories=frozenset(
             scan.get("managed_categories", sorted(Config.managed_categories))
