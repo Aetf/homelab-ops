@@ -34,7 +34,7 @@ bilivideo mirror, and Akamai only accepts its own hdnts-signed paths); gather
 each name's candidate IPs from two public DoH resolvers plus the local
 resolver (the current answer stays a candidate); then time PROBE_BYTES Range
 GETs against every IP with that name as SNI, and against Akamai the way LAN
-clients reach it (the local resolver, i.e. through the gateway's caddy).
+clients reach it (through the local resolver's answer).
 Web-signed URLs are refused without a browser User-Agent plus a bilibili.com
 Referer, so both are sent. Nothing goes through a proxy from the environment:
 that would measure the proxy.
@@ -65,7 +65,7 @@ import uuid
 from dataclasses import dataclass
 
 # bilivideo mirror names that accept a host-swapped upos path (206 as of
-# 2026-09); ranked over plain HTTP for choosing the Caddyfile upstreams. Akamai
+# 2026-09); ranked over plain HTTP. Akamai
 # is absent on purpose: it only serves URLs carrying its own hdnts token.
 MIRRORS = [
     "upos-sz-mirrorcosov.bilivideo.com",
@@ -89,7 +89,7 @@ AKAM_NAME = "upos-hz-mirrorakam.akamaized.net"
 AKAM_BACKED = {"upos-sz-mirrorcosov.bilivideo.com"}
 # How much faster Akamai must be than a name's best edge before that name is
 # dropped in its favour: the fallback costs one failed lookup per stream and
-# puts that share of playback behind the gateway's caddy as well, and the
+# puts that share of playback on Akamai, and the
 # margin keeps run-to-run noise from flipping the answer daily.
 AKAM_MARGIN = 1.25
 SEARCH_API = "https://api.bilibili.com/x/web-interface/search/type"
@@ -252,8 +252,8 @@ def timed_get(url: str, offset: int, resolve: str | None = None) -> tuple[int, f
     if len(out) != 5 or out[0] != "206" or float(out[1]) <= 0:
         return (int(out[0]) if out and out[0].isdigit() else 0), 0.0, 0.0
     size, total, ttfb, tls = (float(x) for x in out[1:])
-    # Rate over the transfer itself: TCP+TLS setup (a LAN hop for Akamai via caddy,
-    # a WAN round trip for the rest) is not what differs between edges.
+    # Rate over the transfer itself: TCP+TLS setup is not what differs between
+    # edges.
     return 206, size * 8 / 1e6 / max(total - tls, 1e-3), (ttfb - tls) * 1000
 
 
@@ -288,7 +288,7 @@ def probe(samples: list[Sample], rounds: int) -> dict:
     log(f"probing {total} endpoints × {rounds} cold ranges over HTTPS "
         f"({PROBE_BYTES >> 20} MiB or {PROBE_TIMEOUT_S} s each; up to {total * rounds * PROBE_TIMEOUT_S // 60 + 1} min)…")
     akamai = timed_series(f"https://{AKAM_NAME}", ranges, rounds)
-    log(f"  {AKAM_NAME} via caddy: {akamai['mbps']} Mbps")
+    log(f"  {AKAM_NAME} via the local resolver: {akamai['mbps']} Mbps")
     edges = []
     for name, ips in pools.items():
         for ip in ips:
@@ -318,7 +318,7 @@ def managed_rules(result: dict, top: int) -> list[str]:
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(result["measured_at"]))
     kind = "cold-range" if result["sample_cold"] else "cache-hit (no fresh sample found)"
     akam = result["akamai"]["mbps"]
-    lines = [MARK_BEGIN, f"# {kind} throughput measured {when}; Akamai via caddy {akam} Mbps.",
+    lines = [MARK_BEGIN, f"# {kind} throughput measured {when}; Akamai via the local resolver {akam} Mbps.",
              "# A-only answers (empty AAAA) keep clients on the listed edges."]
     for name in STEERED_NAMES:
         best = [e for e in result["edges"] if e["name"] == name and e["mbps"] > 0][:top]
@@ -351,7 +351,7 @@ def main() -> None:
         print(f"samples: {' '.join(result['samples'])} ({'cold' if result['sample_cold'] else 'HOT fallback'})")
         print(f"{'endpoint':<36} {'edge IP':<16} {'Mbps hmean/min':>16} {'TTFB ms':>8}")
         a = result["akamai"]
-        print(f"{AKAM_NAME:<36} {'(via caddy)':<16} {a['mbps']:>8}/{a['min_mbps']:<7} {a['ttfb_ms']:>8}")
+        print(f"{AKAM_NAME:<36} {'(local resolver)':<16} {a['mbps']:>8}/{a['min_mbps']:<7} {a['ttfb_ms']:>8}")
         for e in result["edges"]:
             print(f"{e['name']:<36} {e['ip']:<16} {e['mbps']:>8}/{e['min_mbps']:<7} {e['ttfb_ms']:>8}")
         print()
