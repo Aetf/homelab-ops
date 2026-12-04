@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""Rank Bilibili video CDN edges from this network and (optionally) steer LAN
-clients to the best ones through AdGuard DNS rewrites.
+"""Rank Bilibili video CDN edges from this network, and print the AdGuard DNS
+rewrites that would steer LAN clients to the best ones.
 
 Why this exists: overseas, Bilibili hands each media stream to either Akamai
 (upos-hz-mirrorakam.akamaized.net) or one of its overseas cloud mirrors
 (upos-sz-mirror{cos,ali}ov.bilivideo.com); the pick is per stream and
 effectively random. Each mirror name resolves to a pool of edge IPs whose
 throughput from here differs by more than an order of magnitude, and the
-answer a client gets depends on which resolver it asked. Two knobs work
-without touching clients:
-
-  * DNS: answer each mirror name with the IPs of its own edges that measure
-    fastest from here (this script, --apply). Edges only serve their own name
-    (foreign SNI is refused), so pools never mix.
-  * HTTP: the TV app fetches Akamai's share over plain HTTP (the phone app
-    uses HTTPS, which caddy only passes through by SNI); the
-    gw-config Caddyfile re-homes those requests to a mirror (not this
-    script). The URL signature (upsig) covers only the query parameters
-    listed in uparams, never the host, and mirrors ignore Akamai's hdnts.
+answer a client gets depends on which resolver it asked. DNS steers clients
+without touching them: answer each mirror name with the IPs of its own edges
+that measure fastest from here. Edges only serve their own name (foreign SNI
+is refused), so pools never mix.
 
 What it ranks is the cache-miss path. Popular files are cached on every
 edge and all of them serve those at 50-100 Mbps, so hits never tell edges
@@ -51,10 +44,8 @@ carry an Akamai backupUrl and Akamai beats its best edge by AKAM_MARGIN; then
 the name answers NXDOMAIN and players fall back to Akamai without a playback
 gap (tried on the TV app, 2026-09-18).
 
---apply rewrites the managed block of AdGuard user rules on the primary
-instance (adguardhome-sync copies it to the replica); the previous rule set is
-saved under the state directory first. Credentials: ~/.config/adguardhome-sync/env
-(ORIGIN_PASSWORD; user "sync").
+The rules are printed, never written: AdGuard's rules are declared by the
+kluster dns stack, which takes no rule written from outside it.
 """
 
 from __future__ import annotations
@@ -62,7 +53,6 @@ from __future__ import annotations
 import argparse
 import socket
 import json
-import os
 import random
 import statistics
 import subprocess
@@ -73,7 +63,6 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 
 # bilivideo mirror names that accept a host-swapped upos path (206 as of
 # 2026-09); ranked over plain HTTP for choosing the Caddyfile upstreams. Akamai
@@ -122,13 +111,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 REFERER = "https://www.bilibili.com/"
 PROBE_BYTES = 2 * 1024 * 1024
 PROBE_TIMEOUT_S = 8
-ADGUARD_URL = "http://10.0.5.3"
-ADGUARD_USER = "sync"
 MARK_BEGIN = "# >>> bili-cdn-probe managed block (regenerated; edit the script, not this)"
 MARK_END = "# <<< bili-cdn-probe managed block"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "bili-cdn-probe"
 
-# Never route DoH or the AdGuard API through a proxy from the environment.
+# Never route DoH or the probes through a proxy from the environment.
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
 
 
@@ -351,67 +337,11 @@ def managed_rules(result: dict, top: int) -> list[str]:
     return lines
 
 
-def adguard(method: str, endpoint: str, body: dict | None = None) -> dict:
-    env = Path.home() / ".config/adguardhome-sync/env"
-    password = next((l.split("=", 1)[1].strip().strip('"') for l in env.read_text().splitlines()
-                     if l.startswith("ORIGIN_PASSWORD=")), None)
-    if not password:
-        sys.exit(f"ORIGIN_PASSWORD not found in {env}")
-    import base64
-    auth = base64.b64encode(f"{ADGUARD_USER}:{password}".encode()).decode()
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(f"{ADGUARD_URL}{endpoint}", data=data, method=method,
-                                 headers={"Authorization": f"Basic {auth}",
-                                          **({"Content-Type": "application/json"} if data else {})})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        raw = r.read()
-    try:
-        return json.loads(raw)
-    except ValueError:  # set_rules / cache_clear answer with plain "OK"
-        return {}
-
-
-def apply(result: dict, top: int) -> None:
-    rules = adguard("GET", "/control/filtering/status")["user_rules"]
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    backup = STATE_DIR / f"user_rules.{time.strftime('%Y%m%dT%H%M%S')}.txt"
-    backup.write_text("\n".join(rules) + "\n")
-    block = managed_rules(result, top)
-    if MARK_BEGIN in rules and MARK_END in rules:
-        b, e = rules.index(MARK_BEGIN), rules.index(MARK_END)
-        new = rules[:b] + block + rules[e + 1:]
-    elif MARK_BEGIN in rules or MARK_END in rules:
-        sys.exit("managed block markers are unbalanced in AdGuard user rules; fix by hand")
-    else:
-        new = rules + [""] + block
-    # Everything outside the managed block must survive untouched.
-    outside = lambda rs: [r for i, r in enumerate(rs) if not (MARK_BEGIN in rs and rs.index(MARK_BEGIN) <= i <= rs.index(MARK_END))]
-    assert outside(new) == outside(rules) or outside(new) == outside(rules) + [""], "an unmanaged rule would change; aborting"
-    log(f"writing {len(new)} user rules to AdGuard (was {len(rules)}; previous set saved to {backup})…")
-    adguard("POST", "/control/filtering/set_rules", {"rules": new})
-    # Clear the negative cache; the first clear occasionally still serves the old answer.
-    adguard("POST", "/control/cache_clear")
-    adguard("POST", "/control/cache_clear")
-    (STATE_DIR / "last.json").write_text(json.dumps(result, indent=1))
-    # Append-only history: which edges were published when. A playback complaint is
-    # dated, so the first question is always whether the steering changed that day.
-    short = lambda name: name.removeprefix("upos-sz-mirror").split(".")[0]
-    text = "\n".join(block)
-    chosen = " ".join(
-        [f"{short(e['name'])}={e['ip']}/{e['mbps']}" for e in result["edges"] if f";A;{e['ip']}" in text]
-        + [f"{short(n)}=NXDOMAIN" for n in STEERED_NAMES if f"||{n}^$dnsrewrite=NXDOMAIN" in text]
-        + [f"akam={result['akamai']['mbps']}", "cold" if result["sample_cold"] else "HOT-FALLBACK"])
-    with (STATE_DIR / "history.log").open("a") as fh:
-        fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {chosen}\n")
-    print("\n".join(block))
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--rounds", type=int, default=4, help="cold-range GETs per endpoint, alternating samples (default 4)")
     ap.add_argument("--top", type=int, default=2, help="edge IPs to publish per steered name (default 2)")
     ap.add_argument("--json", action="store_true", help="print the full measurement as JSON")
-    ap.add_argument("--apply", action="store_true", help="rewrite the managed AdGuard rule block")
     args = ap.parse_args()
 
     result = probe(pick_samples(), args.rounds)
@@ -430,8 +360,6 @@ def main() -> None:
             print(f"{n['name']:<38} {n['http_mbps']:>6}")
         print()
         print("\n".join(managed_rules(result, args.top)))
-    if args.apply:
-        apply(result, args.top)
 
 
 if __name__ == "__main__":

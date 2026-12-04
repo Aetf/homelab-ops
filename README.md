@@ -6,9 +6,6 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
 
 ## Scripts
 
-- `bin/check-gw` — daily gateway health check: config drift on the UDM-SE
-  (via `~/.config/gw-config/deploy.sh --check`) and TLS certificate expiry
-  for the internal reverse proxy; mails a report when something is off.
 - `bin/check-gateway` — daily gateway health check against the cluster's
   declaration of the device: relays the findings of `gateway-health`, which
   the cluster renders onto the UDM-SE; probes each certificate the
@@ -33,14 +30,13 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
   alerts on other startup failures.
 - `bin/bili-cdn-probe` — measures the Bilibili video CDN edges reachable
   from the LAN on the cache-miss path (fresh ranges of moderately watched
-  videos; cache hits are fast everywhere) and, with `--apply`, steers each
-  mirror name to its fastest edges through AdGuard DNS rewrites (a marked,
-  regenerated rule block), or answers NXDOMAIN for a name whose streams
-  carry an Akamai backup when Akamai is decisively faster. Overseas,
-  Bilibili spreads a video's streams over Akamai and its cloud mirrors at
-  random, and the edge pool behind each mirror name spans an order of
-  magnitude in throughput; the plain-HTTP Akamai half used by the TV app is
-  re-homed by the gateway's Caddyfile instead. Needs `uvx` (`yt-dlp` fetches
+  videos; cache hits are fast everywhere) and prints the AdGuard DNS
+  rewrites that would steer each mirror name to its fastest edges, or answer
+  NXDOMAIN for a name whose streams carry an Akamai backup when Akamai is
+  decisively faster. Overseas, Bilibili spreads a video's streams over Akamai
+  and its cloud mirrors at random, and the edge pool behind each mirror name
+  spans an order of magnitude in throughput. It writes no rule: AdGuard's
+  rules are declared by the cluster. Needs `uvx` (`yt-dlp` fetches
   freshly signed stream URLs) and `curl`.
 
 ## Containerized jobs
