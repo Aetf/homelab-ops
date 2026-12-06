@@ -48,13 +48,15 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
   reports `DMARC/Reports` outside the inbox; the job triages the unread
   ones over IMAP. A senders inventory (`senders.json`: the domain's own
   DKIM/SPF identities and networks, plus notes) decides deterministically
-  whether a failing record is the domain's own mail; `claude` gets the raw
-  per-record auth results and the inventory and returns ACTION or NOTICE,
-  and can raise but not lower that floor. Every report with failures yields
+  whether a failing record is the domain's own mail; a Claude model, asked
+  through one Messages API request per report, gets the raw per-record auth
+  results and the inventory and returns ACTION or NOTICE, and can raise but
+  not lower that floor. Every report with failures yields
   a summary mail whose `List-Id` names its tier, so Gmail files notices
   outside the inbox and lets only actions in. Credentials are injected at
-  runtime (`~/.config/dmarc-check/env`), including the Console API key (`ANTHROPIC_AUTH_TOKEN`)
-  that `claude -p` authenticates with. See `dmarc-check/dmarc_check.py`.
+  runtime (`~/.config/dmarc-check/env`), including the Console API key
+  (`ANTHROPIC_API_KEY`) the requests authenticate with. See
+  `dmarc-check/dmarc_check.py`.
 - `seedwatch/` — qBittorrent seed lifecycle reconciler with a small web
   UI. The download client hardlinks completed torrents into the media
   library, so `st_nlink == 1` on every media file of a settled torrent

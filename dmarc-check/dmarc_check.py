@@ -30,11 +30,13 @@ Classification has a deterministic floor and a model on top:
     passing result for one of those identities, or comes from one of those
     networks, is the domain's own mail failing DMARC: that is always ACTION.
     Everything else is "unrecognized" — by definition not ours.
-  - `claude -p` receives the full per-record auth results, the per-record
-    classification and the inventory notes, and returns ACTION or NOTICE plus
-    a short explanation. It can raise a report to ACTION (e.g. unrecognized
-    mail that the policy did NOT stop); it cannot lower the floor. A claude
-    failure is ACTION: the triage itself is broken and needs fixing.
+  - A Claude model, asked through one Messages API request per report,
+    receives the full per-record auth results, the per-record classification
+    and the inventory, and returns ACTION or NOTICE plus a short explanation.
+    It can raise a report to ACTION (e.g. unrecognized mail that the policy
+    did NOT stop); it cannot lower the floor. A failed request, a refusal or
+    an answer outside the schema is ACTION: the triage itself is broken and
+    needs fixing.
 
 Unrecognized sources that the published policy already quarantined/rejected
 are spoofing handled as designed; they are NOTICE, and neither the prompt nor
@@ -48,11 +50,11 @@ State ($STATE_DIR/state.json): `processed` {report key -> verdict} makes a
 re-run after a partial failure (mail sent, flag not stored) not mail twice;
 `cooldown` {domain -> epoch} is the ACTION rate limit.
 
-Standard library only; runtime inputs are the env vars below (plus
-ANTHROPIC_AUTH_TOKEN, a Console API key read by `claude -p` itself), the mounted senders
-inventory, and the state dir. The key belongs to the Console organization
-linked to the Max plan, so the calls draw on its monthly API credit instead
-of the subscription's usage limits.
+Standard library plus the `anthropic` SDK; runtime inputs are the env vars
+below (plus ANTHROPIC_API_KEY, a Console API key the SDK reads itself), the
+mounted senders inventory, and the state dir. The key belongs to the Console
+organization linked to the Max plan, so the requests draw on its monthly API
+credit.
 """
 
 import email
@@ -67,12 +69,13 @@ import os
 import re
 import smtplib
 import ssl
-import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
+
+import anthropic
 
 ACTION = "ACTION"
 NOTICE = "NOTICE"
@@ -113,11 +116,11 @@ def load_config():
         action_label=env("DMARC_ACTION_LABEL", "DMARC/Action"),
         senders_path=env("DMARC_SENDERS", "/config/senders.json"),
         state_dir=env("STATE_DIR", "/state"),
-        claude_bin=env("DMARC_CLAUDE_BIN", "claude"),
-        claude_timeout=int(env("DMARC_CLAUDE_TIMEOUT", "180")),
+        model=env("DMARC_MODEL", "claude-opus-5-5"),
+        api_timeout=float(env("DMARC_API_TIMEOUT", "180")),
         cooldown_days=float(env("DMARC_COOLDOWN_DAYS", "7")),
         # When set, mutate nothing and send nothing — just report what would
-        # happen. claude is still consulted so its verdicts can be observed.
+        # happen. The model is still asked so its verdicts can be observed.
         dry_run=bool(env("DMARC_DRY_RUN")),
     )
 
@@ -348,18 +351,62 @@ def describe_record(r):
 
 
 # --------------------------------------------------------------------------- #
-# claude triage
+# model triage
 # --------------------------------------------------------------------------- #
-def build_prompt(report, floor, senders):
+SUMMARY_MAX = 80
+
+# The answer's shape, enforced by the API as structured output. The API takes
+# no string-length keyword, so the summary's bound is stated in its
+# description and checked in ask_model().
+TRIAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": [ACTION, NOTICE]},
+        "summary": {"type": "string",
+                    "description": f"One line, at most {SUMMARY_MAX} characters."},
+        "body": {"type": "string",
+                 "description": "2-5 sentences: what the failing sources are and, "
+                                "for ACTION, the concrete action."},
+    },
+    "required": ["verdict", "summary", "body"],
+    "additionalProperties": False,
+}
+
+TRIAGE_INSTRUCTIONS = """\
+You triage DMARC aggregate reports for the administrator of a mail domain. \
+Each request is one report: the records that failed DMARC (neither SPF nor \
+DKIM aligned, or quarantined/rejected by the receiver), each with the \
+receiver's raw DKIM and SPF results and whether its source matched the \
+domain's inventory of its own mail streams, given below.
+
+Decide whether the administrator has to act.
+
+ACTION = something the administrator must change or investigate: the \
+domain's own mail is failing (any record marked OWN - this is already decided \
+and you must answer ACTION), unrecognized mail using the domain was NOT \
+stopped by the policy (disposition none) in a way that looks like abuse, or a \
+volume/pattern that warrants tightening the policy.
+
+NOTICE = nothing to do: unrecognized sources that the published policy \
+already quarantined or rejected (spoofing handled as designed), or \
+forwarding/mailing-list artefacts with no fix on our side.
+
+Never recommend authorizing an unrecognized source (adding it to SPF, \
+publishing a DKIM key for it, routing mail through it). Do not guess that an \
+unrecognized source is the domain's own web host or service: the inventory \
+below is authoritative. Use the raw DKIM d= domain to say whose \
+infrastructure sent it.
+
+Answer with the verdict, a summary of one line of at most 80 characters, and \
+a body of 2-5 sentences: what the failing sources are and, for ACTION, the \
+concrete action."""
+
+
+def build_system(report, senders):
+    """The stable part of a request: the instructions and the domain's inventory."""
     inv = senders.get(report["domain"])
-    lines = [
-        "You are triaging a DMARC aggregate report for the administrator of "
-        f"{report['domain']} (published policy p={report['policy_p']}).",
-        f"Reporter: {report['org']}, report_id={report['report_id']}, "
-        f"period {report['begin']}..{report['end']}.",
-        "",
-        "What the administrator knows about this domain's own mail:",
-    ]
+    lines = [TRIAGE_INSTRUCTIONS, "",
+             f"What the administrator knows about {report['domain']}'s own mail:"]
     if inv:
         lines.append(f"  {inv['notes']}")
         lines.append("  Authentication identities that are ours: "
@@ -371,82 +418,102 @@ def build_prompt(report, floor, senders):
         lines.append("  This inventory is complete: a source that matches none of it is "
                      "NOT one of the domain's mail streams.")
     else:
-        lines.append("  (no inventory for this domain — you cannot tell own mail from "
+        lines.append("  (no inventory for this domain - you cannot tell own mail from "
                      "third-party mail; say so)")
-    lines += [
-        "",
-        f"{report['failure_messages']} of {report['total_messages']} message(s) failed "
-        "DMARC (neither SPF nor DKIM aligned, or quarantined/rejected). Failing "
-        "records, with the receiver's raw DKIM/SPF results and whether the source "
-        "matched the inventory:",
-    ]
-    lines += [f"  - {describe_record(r)}" for r in report["failures"]]
-    lines += [
-        "",
-        "Decide whether the administrator has to act.",
-        "ACTION = something the administrator must change or investigate: the domain's "
-        "own mail is failing (any record marked OWN — this is already decided and "
-        "you must answer ACTION), unrecognized mail using the domain was NOT stopped "
-        "by the policy (disposition none) in a way that looks like abuse, or a "
-        "volume/pattern that warrants tightening the policy.",
-        "NOTICE = nothing to do: unrecognized sources that the published policy "
-        "already quarantined or rejected (spoofing handled as designed), or "
-        "forwarding/mailing-list artefacts with no fix on our side.",
-        "Never recommend authorizing an unrecognized source (adding it to SPF, "
-        "publishing a DKIM key for it, routing mail through it). Do not guess that "
-        "an unrecognized source is the domain's own web host or service: the "
-        "inventory above is authoritative. Use the raw DKIM d= domain to say whose "
-        "infrastructure sent it.",
-        f"The deterministic pre-check says: {floor}.",
-        "",
-        "Output format, plain text only:",
-        "  line 1: VERDICT: ACTION   or   VERDICT: NOTICE",
-        "  line 2: SUMMARY: <one line, at most 80 characters>",
-        "  line 3: empty",
-        "  then 2-5 sentences: what the failing sources are and, for ACTION, the "
-        "concrete action.",
-    ]
     return "\n".join(lines)
 
 
-def parse_claude_output(out):
-    """-> (verdict or None, summary or None, body)."""
-    verdict = summary = None
-    body_lines = []
-    for line in out.strip().splitlines():
-        m = re.match(r"\s*VERDICT:\s*(\w+)", line, re.I)
-        if verdict is None and m:
-            v = m.group(1).upper()
-            verdict = v if v in (ACTION, NOTICE) else None
-            continue
-        m = re.match(r"\s*SUMMARY:\s*(.*)", line, re.I)
-        if summary is None and m:
-            summary = m.group(1).strip()[:100] or None
-            continue
-        body_lines.append(line)
-    return verdict, summary, "\n".join(body_lines).strip()
+def build_user_message(report, floor):
+    """The report's own facts."""
+    lines = [
+        f"DMARC aggregate report for {report['domain']} (published policy "
+        f"p={report['policy_p']}). Reporter: {report['org']}, "
+        f"report_id={report['report_id']}, period {report['begin']}..{report['end']}.",
+        "",
+        f"{report['failure_messages']} of {report['total_messages']} message(s) failed "
+        "DMARC. Failing records:",
+    ]
+    lines += [f"  - {describe_record(r)}" for r in report["failures"]]
+    lines += ["", f"The deterministic pre-check says: {floor}."]
+    return "\n".join(lines)
 
 
-def analyze_with_claude(report, floor, senders):
-    """Return (verdict, summary, explanation). Any failure -> ACTION."""
-    prompt = build_prompt(report, floor, senders)
+class TriageError(Exception):
+    """The model answered, but not with a usable verdict; the message says why."""
+
+
+def ask_model(report, floor, senders):
+    """One Messages API request -> (verdict, summary, body).
+
+    Raises anthropic.AnthropicError when the request fails and TriageError
+    when the answer is a refusal, is cut short, or is outside the schema.
+    """
+    client = anthropic.Anthropic(timeout=CONFIG["api_timeout"])
+    response = client.messages.create(
+        model=CONFIG["model"],
+        # Room for the adaptive thinking ahead of the short answer: the bound
+        # is only a ceiling, and an answer cut short by it is a failure.
+        max_tokens=16000,
+        # One cache breakpoint, on the system block. A run sends one request
+        # per failing report, back to back, and every report of a domain
+        # shares this block, so the second and later requests of a run read
+        # it from the cache instead of paying for it again; a run with a
+        # single failing report pays the write premium (a quarter of the
+        # block's input price) once. A block shorter than the model's
+        # minimum cacheable prefix is simply not cached, at no charge.
+        system=[{"type": "text", "text": build_system(report, senders),
+                 "cache_control": {"type": "ephemeral"}}],
+        messages=[{"role": "user", "content": build_user_message(report, floor)}],
+        output_config={"format": {"type": "json_schema", "schema": TRIAGE_SCHEMA}},
+    )
+    u = response.usage
+    log(f"model {response.model} stop={response.stop_reason} input={u.input_tokens} "
+        f"cache_write={u.cache_creation_input_tokens} cache_read={u.cache_read_input_tokens} "
+        f"output={u.output_tokens} request_id={response._request_id}")
+
+    if response.stop_reason == "refusal":
+        d = response.stop_details
+        raise TriageError("the model refused"
+                          + (f" ({d.category}: {d.explanation})" if d else ""))
+    if response.stop_reason != "end_turn":
+        raise TriageError(f"the answer stopped at {response.stop_reason}")
+    text = "".join(b.text for b in response.content if b.type == "text")
     try:
-        proc = subprocess.run(
-            [CONFIG["claude_bin"], "-p", prompt, "--output-format", "text"],
-            capture_output=True, text=True, timeout=CONFIG["claude_timeout"],
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        log(f"claude analysis failed ({e}); verdict ACTION")
-        return ACTION, "triage model unavailable", f"claude could not run: {e}"
-    if proc.returncode != 0:
-        err = proc.stderr.strip()[:300]
-        log(f"claude exited {proc.returncode} ({err}); verdict ACTION")
-        return ACTION, "triage model unavailable", f"claude exited {proc.returncode}: {err}"
-    verdict, summary, body = parse_claude_output(proc.stdout)
-    if verdict is None:
-        log("claude output has no parseable verdict; verdict ACTION")
-        return ACTION, "triage model gave no verdict", proc.stdout.strip()
-    return verdict, summary, body
+        answer = json.loads(text)
+    except ValueError as e:
+        raise TriageError(f"the answer is not JSON ({e}): {text[:300]!r}") from None
+    verdict = answer.get("verdict") if isinstance(answer, dict) else None
+    summary = answer.get("summary") if isinstance(answer, dict) else None
+    body = answer.get("body") if isinstance(answer, dict) else None
+    if (verdict not in (ACTION, NOTICE) or not isinstance(body, str)
+            or not isinstance(summary, str) or not summary.strip()
+            or len(summary) > SUMMARY_MAX or "\n" in summary):
+        raise TriageError(f"the answer does not match the schema: {text[:300]!r}")
+    return verdict, summary.strip(), body.strip()
+
+
+def analyze_with_model(report, floor, senders):
+    """Return (verdict, summary, explanation). Any failure -> ACTION."""
+    summary = "triage model unavailable"
+    # Checked here because the SDK reports a missing credential as a bare
+    # TypeError, which is not one of its own exceptions.
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        why = "ANTHROPIC_API_KEY is not set"
+    else:
+        try:
+            return ask_model(report, floor, senders)
+        except anthropic.APIStatusError as e:
+            why = (f"API error {e.status_code} {e.type or 'unknown'}: "
+                   f"{e.api_message or e.message} (request_id={e.request_id})")
+        except anthropic.APIConnectionError as e:
+            why = f"API unreachable: {e}" + (f" ({e.__cause__})" if e.__cause__ else "")
+        except anthropic.AnthropicError as e:
+            why = f"API client error: {e}"
+        except TriageError as e:
+            why = str(e)
+            summary = "triage model gave no verdict"
+    log(f"triage failed ({why}); verdict ACTION")
+    return ACTION, summary, why
 
 
 # --------------------------------------------------------------------------- #
@@ -577,7 +644,7 @@ def handle_message(m, uid, state, senders):
         return "clean"
 
     floor = classify_records(report, senders)
-    verdict, summary, analysis = analyze_with_claude(report, floor, senders)
+    verdict, summary, analysis = analyze_with_model(report, floor, senders)
     if floor == ACTION:
         verdict = ACTION
 
@@ -602,7 +669,7 @@ def handle_message(m, uid, state, senders):
 def main():
     load_config()
     if CONFIG["dry_run"]:
-        log("DRY RUN: no mailbox changes, no mail sent (claude still consulted)")
+        log("DRY RUN: no mailbox changes, no mail sent (the model is still asked)")
     senders = load_senders(CONFIG["senders_path"])
     state = load_state()
 
