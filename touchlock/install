@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Build touchlock and install it on a rooted (Magisk) arm64 phone:
+#   ./install <adb serial>
+# It takes effect at the phone's next boot.
+set -euo pipefail
+cd "$(dirname "$0")"
+serial=${1:?usage: install <adb serial>}
+out=$(mktemp -d)
+trap 'rm -r "$out"' EXIT
+echo "building…"
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 mise x go@1.27.3 -- \
+  go build -trimpath -ldflags='-s -w' -o "$out/touchlock" .
+echo "installing on $serial…"
+adb -s "$serial" push "$out/touchlock" service.sh /data/local/tmp/ >/dev/null
+adb -s "$serial" shell "su -c '
+  set -e
+  mkdir -p /data/adb/touchlock
+  cd /data/local/tmp
+  cp touchlock /data/adb/touchlock/touchlock.new
+  chmod 700 /data/adb/touchlock/touchlock.new
+  mv /data/adb/touchlock/touchlock.new /data/adb/touchlock/touchlock
+  cp service.sh /data/adb/service.d/touchlock.sh
+  chmod 700 /data/adb/service.d/touchlock.sh
+  rm touchlock service.sh
+'"
+echo "installed; reboot the phone to start it"

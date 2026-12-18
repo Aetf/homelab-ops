@@ -39,6 +39,16 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
   rules are declared by the cluster. Needs `uvx` (`yt-dlp` fetches
   freshly signed stream URLs) and `curl`.
 
+## Phone
+
+- `touchlock/` — keeps the touchscreen of a rooted (Magisk) Android phone
+  locked while `adb shell input` keeps working, for a phone that is driven
+  remotely and has no screen lock. It holds the input device exclusively;
+  `SIGUSR1` opens the touchscreen for half an hour, `SIGUSR2` locks it again.
+  `touchlock/install <adb serial>` builds it and installs it as a Magisk boot
+  script. It stops casual use, not an attacker: a USB mouse or a reflash gets
+  around it.
+
 ## Containerized jobs
 
 - `dmarc-check/` — daily DMARC aggregate-report triage. Unlike the `bin/`
