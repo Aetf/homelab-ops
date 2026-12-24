@@ -6,6 +6,11 @@
 # to the journal. The contract this reads is kluster's physical/gateway.md §1.6,
 # and every playbook named here is a bullet of its §3.
 #
+# Every run that reaches its end, healthy or not, replaces $METRICS, which the
+# host's node_exporter serves: one series per finding, and the file's own time
+# for when the check last ran. A finding's state stays out of it, since it
+# changes from day to day and a changed label is another series.
+#
 # A finding is one line, `<subject>: <state> — playbook: physical/gateway.md
 # §3, "<title>"`, the shape gateway-health prints, so the device's findings are
 # relayed as they are. Each reading stands alone: one that cannot be taken is a
@@ -19,6 +24,7 @@ COPIES=$HOME/.config/gw-backups/unifi
 CERT_MIN_DAYS=21
 COPIED_AFTER_DAYS=8 # a pull period and a day
 NEWEST_MAX_DAYS=32  # the controller's monthly schedule, a console setting
+METRICS=/var/lib/host-checks/check-gateway.prom
 
 DID_NOT_RUN='The check did not run'
 NOT_RENEWING="The proxy's certificate is not renewing"
@@ -149,13 +155,46 @@ else
     fi
 fi
 
-# 4. The findings go by mail, one block each; the subject carries the count.
+# 4. The findings as metrics. Two findings of one subject under one title are
+# one series: the exporter refuses a file that names a series twice.
+label() {
+    local v=${1//\\/\\\\}
+    v=${v//\"/\\\"}
+    printf '%s' "${v//$'\n'/\\n}"
+}
+series() {
+    local line subject title
+    for line in "${findings[@]}"; do
+        if [[ $line =~ ^(.+)' — playbook: physical/gateway.md §3, "'(.+)'"'$ ]]; then
+            title=${BASH_REMATCH[2]} subject=${BASH_REMATCH[1]%%: *}
+        else
+            title=$DID_NOT_RUN subject='gateway-health, a line that names no playbook'
+        fi
+        printf 'gateway_check_finding{subject="%s",finding="%s"} 1\n' "$(label "$subject")" "$(label "$title")"
+    done | sort -u
+}
+write_metrics() {
+    local new=$METRICS.$$
+    {
+        echo '# HELP gateway_check_finding A finding of the last run of check-gateway, under the playbook that answers it.'
+        echo '# TYPE gateway_check_finding gauge'
+        series
+    } >"$new" && chmod 644 "$new" && mv -f "$new" "$METRICS"
+}
+failed=0
+if ! write_metrics; then
+    echo "check-gateway: $METRICS was not written" >&2
+    failed=1
+fi
+
+# 5. The findings go by mail, one block each; the subject carries the count.
 if ((${#findings[@]} == 0)); then
     echo "healthy: gateway-health reports nothing; $probed certificate(s) verified, the nearest expiry ${nearest}d away; ${copied:-no autobackup older than ${COPIED_AFTER_DAYS}d} copied, the newest on the device ${newest_age}d old"
-    exit 0
+    exit "$failed"
 fi
 printf '%s\n\n' "${findings[@]}"
 if ! printf '%s\n\n' "${findings[@]}" | mail -A Google -s "[actionable] homelab-ops/check-gateway: ${#findings[@]} finding(s)" "$MAILTO"; then
     echo "check-gateway: the mail with ${#findings[@]} finding(s) was not sent" >&2
-    exit 1
+    failed=1
 fi
+exit "$failed"

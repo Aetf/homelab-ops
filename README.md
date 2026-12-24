@@ -11,7 +11,9 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
   the cluster renders onto the UDM-SE; probes each certificate the
   reverse proxy obtains from the LAN (served, verified for its name, three
   weeks or more left); and checks that the controller's autobackups are
-  copied off the device and recent. Mails each finding with the playbook
+  copied off the device and recent. Every run writes its findings to
+  `/var/lib/host-checks/check-gateway.prom`, which the host's node_exporter
+  serves to the cluster's rules. Mails each finding with the playbook
   that answers it, an entry of §3 of
   [kluster's gateway document](https://github.com/Aetf/kluster/blob/main/docs/physical/gateway.md).
 - `bin/check-in <job>` — a job's check-in to its Home Assistant dead-man
