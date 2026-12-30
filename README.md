@@ -26,10 +26,6 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
   autobackups from the gateway into `~/.config/gw-backups`; a transfer that
   fails is named on stderr and in the exit status. The AdGuard resolvers'
   configuration is declared by the cluster and not copied.
-- `bin/check-hath` — periodic health check for the Hentai@Home client
-  running in k8s: restarts it when the pod is broken or silent, or when its
-  startup connectivity test failed but the public endpoint answers now;
-  alerts on other startup failures.
 - `bin/bili-cdn-probe` — measures the Bilibili video CDN edges reachable
   from the LAN on the cache-miss path (fresh ranges of moderately watched
   videos; cache hits are fast everywhere) and prints the AdGuard DNS
