@@ -47,6 +47,15 @@ scoped to the homelab host via a yadm `##h.<hostname>` alternate.
   script. It stops casual use, not an attacker: a USB mouse or a reflash gets
   around it.
 
+- `wechat/wx` — reads and sends WeChat messages on that phone over adb.
+  WeChat hides its accessibility tree, so `wx watch` reads incoming text from
+  the system notifications, and `wx send` checks the chat window by pixels: it
+  types only when the open chat's title bar matches the one recorded with
+  `wx learn`, and does not send the same text twice within ten minutes.
+  The coordinates are for a 1080x2340 screen with Gboard. Needs `adb` and the
+  `mobilecli` that the mobile-mcp plugin downloads; `wx --help` lists the
+  commands.
+
 ## Containerized jobs
 
 - `dmarc-check/` — daily DMARC aggregate-report triage. Unlike the `bin/`

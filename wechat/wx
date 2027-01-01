@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Read and send WeChat messages on an Android phone over adb.
+
+WeChat hides its accessibility tree, so incoming text is read from the system
+notifications and the chat window is checked by pixels. Coordinates are for
+WeChat on a 1080x2340 screen with Gboard.
+
+    wx shot                      bring WeChat up, save a screenshot, print its path
+    wx learn CHAT                remember the open chat's title bar as CHAT
+    wx send CHAT TEXT...         send each TEXT as its own message, if CHAT is open
+    wx watch TITLE [--every A B] print messages of the chat whose notification
+                                 title starts with TITLE; with --every, in batches
+                                 A to B seconds after the first unread one
+    wx off                       go home, turn the screen off
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import NamedTuple
+
+DEVICE = os.environ.get("WX_DEVICE", "192.168.80.222:5555")
+STATE = Path(os.environ.get("WX_STATE", "/var/lib/build/phone/wechat"))
+SCREENSHOT = STATE / "screen.png"
+RAW = "/data/local/tmp/wx.raw"
+
+WIDTH = 1080
+ROW = WIDTH * 4
+HEADER_PIXELS = 4  # screencap's 16-byte header, counted in 4-byte pixels
+TITLE_TOP, TITLE_ROWS, TITLE_LEFT, TITLE_RIGHT = 100, 90, 150, 930
+
+INPUT_BOX = "485,2264"
+INPUT_BOX_WITH_KEYBOARD = "300,1354"
+SEND_BUTTON = "984,1354"
+
+RESEND_WINDOW = 600  # seconds in which the same text is not sent twice
+
+
+def mobilecli() -> str:
+    """The input helper that ships with the mobile-mcp plugin; it types Chinese."""
+    pattern = "_npx/*/node_modules/@mobilenext/mobilecli-linux-amd64/mobilecli-linux-amd64"
+    cache = Path(os.environ.get("npm_config_cache", Path.home() / ".cache/npm"))
+    found = sorted(cache.glob(pattern), key=lambda p: p.stat().st_mtime)
+    if not found:
+        sys.exit(f"mobilecli not found under {cache}; start the mobile-mcp plugin once")
+    return str(found[-1])
+
+
+def adb(command: str) -> bytes:
+    args = ["adb", "-s", DEVICE, "exec-out", command]
+    return subprocess.run(args, check=False, capture_output=True, timeout=15).stdout
+
+
+def io(*args: str, text: str | None = None) -> None:
+    command = [mobilecli(), "io", *args, "--device", DEVICE]
+    if text is not None:
+        command += ["--", text]
+    done = subprocess.run(command, check=False, capture_output=True, text=True, timeout=15)
+    if done.returncode:
+        sys.exit(f"io {args[0]} failed: {(done.stderr or done.stdout).strip()[:300]}")
+
+
+class Screen(NamedTuple):
+    title: str | None  # None when the title bar is blank, as on a dark screen
+    keyboard: bool
+    can_send: bool  # the send button is green: the input box holds text
+    own_last: bool  # the lowest bubble is ours; meaningful with the keyboard up
+
+
+def look() -> Screen:
+    def pixel(x: int, y: int) -> str:
+        return f"dd if={RAW} bs=4 skip={y * WIDTH + x + HEADER_PIXELS} count=1 2>/dev/null"
+
+    data = adb(
+        f"screencap > {RAW}; {pixel(20, 1480)}; {pixel(930, 1354)}; {pixel(880, 1195)}; "
+        f"dd if={RAW} bs={ROW} skip={TITLE_TOP} count={TITLE_ROWS + 1} 2>/dev/null"
+    )
+    keys, button, bubble, bar = data[:4], data[4:8], data[8:12], data[12 + 16 :]
+    if len(bar) < TITLE_ROWS * ROW:
+        sys.exit(f"no screenshot from {DEVICE}; try: adb connect {DEVICE}")
+    title = b"".join(
+        bar[r * ROW + TITLE_LEFT * 4 : r * ROW + TITLE_RIGHT * 4] for r in range(TITLE_ROWS)
+    )
+    return Screen(
+        title=hashlib.sha256(title).hexdigest() if len(set(title)) > 8 else None,
+        keyboard=20 < max(keys[:3]) < 80,
+        can_send=button[0] < 30 and button[1] > 170 and 70 < button[2] < 120,
+        own_last=bubble[0] < 0xB0,
+    )
+
+
+def wait(condition, seconds: float) -> bool:
+    """Poll the screen until the condition holds; False when it never does."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition(look()):
+            return True
+    return False
+
+
+def foreground() -> None:
+    # A dozing screen ignores keyevent 224; 26 toggles, so only when not awake.
+    adb(
+        "dumpsys power | grep -q mWakefulness=Awake && input keyevent 224 || input keyevent 26; "
+        "am start -n com.tencent.mm/.ui.LauncherUI >/dev/null 2>&1"
+    )
+    if not wait(lambda s: s.title is not None, 5):
+        sys.exit("the screen stayed dark")
+
+
+def screenshot() -> None:
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    SCREENSHOT.write_bytes(adb("screencap -p"))
+
+
+def load(name: str) -> dict:
+    path = STATE / name
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save(name: str, value: dict) -> None:
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (STATE / name).write_text(json.dumps(value, ensure_ascii=False, indent=1))
+
+
+def cmd_shot(_: argparse.Namespace) -> None:
+    foreground()
+    time.sleep(1)
+    screenshot()
+    print(SCREENSHOT)
+
+
+def cmd_learn(args: argparse.Namespace) -> None:
+    title = look().title
+    if title is None:
+        sys.exit("the title bar is blank; is the screen on?")
+    save("titles.json", load("titles.json") | {args.chat: title})
+    screenshot()
+    print(f"learned {args.chat}; check that it is the open chat: {SCREENSHOT}")
+
+
+def type_text(text: str) -> None:
+    # `io text` pastes Chinese through the clipboard and sometimes misses. A
+    # second paste is safe only while the box is still empty.
+    for _ in range(3):
+        io("text", text=text)
+        if wait(lambda s: s.can_send, 1.8):
+            return
+        io("tap", text=INPUT_BOX_WITH_KEYBOARD)
+        time.sleep(0.3)
+    screenshot()
+    sys.exit(f"not sent, the text never reached the input box: {text}")
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    title = load("titles.json").get(args.chat)
+    if title is None:
+        sys.exit(f"unknown chat {args.chat}; open it and run: wx learn {args.chat}")
+    sent = {k: t for k, t in load("sent.json").items() if time.time() - t < RESEND_WINDOW}
+    try:
+        foreground()
+        if not wait(lambda s: s.title == title, 5):
+            screenshot()
+            sys.exit(f"nothing sent, {args.chat} is not the open chat: {SCREENSHOT}")
+        for _ in range(3):
+            if look().keyboard:
+                break
+            io("tap", text=INPUT_BOX)
+            wait(lambda s: s.keyboard, 1.5)
+        else:
+            sys.exit("nothing sent, the keyboard did not open")
+        time.sleep(0.4)
+        if look().can_send:
+            sys.exit("nothing sent, the input box already holds a draft")
+
+        for text in args.text:
+            key = hashlib.sha256(f"{args.chat}\0{text}".encode()).hexdigest()
+            if key in sent:
+                print(f"skipped, sent in the last {RESEND_WINDOW // 60} minutes: {text}")
+                continue
+            type_text(text)
+            if look().title != title:
+                sys.exit(f"not sent, the open chat changed: {text}")
+            io("tap", text=SEND_BUTTON)
+            # Recorded before the outcome is known: a lost message is easier to
+            # mend than one sent twice.
+            sent[key] = time.time()
+            save("sent.json", sent)
+            gone = wait(lambda s: not s.can_send, 3)
+            print(f"{'sent' if gone else 'unsure, check the screenshot'}: {text}", flush=True)
+            time.sleep(0.2)
+        newer = not look().own_last
+        screenshot()
+        if newer:
+            print(f"the last message may not be ours, read the screenshot: {SCREENSHOT}")
+    finally:
+        # Notifications come only while the chat is not in the foreground.
+        io("button", text="HOME")
+
+
+def notifications(title: str) -> list[tuple[str, str]] | None:
+    """(time, text) of the chat's posted notifications; None when adb is down."""
+    command = (
+        "dumpsys notification --noredact | "
+        "sed -n '/^ *NotificationRecord(.*pkg=com.tencent.mm /,/^ *stats=/p'; echo END"
+    )
+    try:
+        dump = adb(command).decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        return None
+    if "END" not in dump:
+        return None
+    found = []
+    for record in re.split(r"(?=^ *NotificationRecord\()", dump, flags=re.MULTILINE):
+        name = re.search(r"android\.title=\w+ \((.*)\)$", record, re.MULTILINE)
+        if not name or not name[1].startswith(title):
+            continue
+        text = re.search(
+            r"android\.text=\w+ \((.*?)\)\n\s+(?:android\.|\w+[.=]|\})", record, re.DOTALL
+        )
+        when = re.search(r"\bwhen=(\d+)", record)
+        found.append((when[1] if when else "", text[1] if text else "(unreadable)"))
+    return found
+
+
+def cmd_watch(args: argparse.Namespace) -> None:
+    seen = set(notifications(args.title) or [])
+    batch: list[str] = []
+    due = last = 0.0
+    failures = 0
+    print(f"watching {args.title}", flush=True)
+    while True:
+        current = notifications(args.title)
+        if current is None:
+            failures += 1
+            if failures == 5:
+                print(f"lost the phone at {DEVICE}, reconnecting", flush=True)
+            subprocess.run(["adb", "connect", DEVICE], check=False, capture_output=True)
+        else:
+            if failures >= 5:
+                print("phone is back", flush=True)
+            failures = 0
+            for item in current:
+                if item in seen:
+                    continue
+                seen.add(item)
+                last = time.monotonic()
+                if not batch:
+                    due = last + (random.uniform(*args.every) if args.every else 0)
+                batch.append(f"{time.strftime('%T')} {item[1]}")
+        # A batch also waits for a pause, so it does not cut into a burst.
+        quiet = not args.every or time.monotonic() - last > 20
+        if batch and quiet and time.monotonic() >= due:
+            print("\n".join(batch), flush=True)
+            batch = []
+        time.sleep(0.5)
+
+
+def cmd_off(_: argparse.Namespace) -> None:
+    adb(f"rm -f {RAW}; input keyevent 3; input keyevent 223")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(required=True, metavar="COMMAND")
+    commands.add_parser("shot").set_defaults(run=cmd_shot)
+    learn = commands.add_parser("learn")
+    learn.add_argument("chat")
+    learn.set_defaults(run=cmd_learn)
+    send = commands.add_parser("send")
+    send.add_argument("chat")
+    send.add_argument("text", nargs="+")
+    send.set_defaults(run=cmd_send)
+    watch = commands.add_parser("watch")
+    watch.add_argument("title")
+    watch.add_argument("--every", nargs=2, type=float, metavar=("A", "B"))
+    watch.set_defaults(run=cmd_watch)
+    commands.add_parser("off").set_defaults(run=cmd_off)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()
